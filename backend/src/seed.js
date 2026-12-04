@@ -24,7 +24,7 @@ export function seedIfEmpty() {
     if (!db.prepare("SELECT 1 FROM users WHERE role='admin'").get()) {
       db.prepare("INSERT INTO users (id,name,email,password_hash,role,profile_id,created_at) VALUES (?,?,?,?,?,NULL,?)")
         .run(uid("user"), "Turf Admin", config.seedAdminEmail, bcrypt.hashSync(config.seedAdminPassword, 10), "admin", new Date().toISOString());
-      console.log(`Created admin account: ${config.seedAdminEmail} / ${config.seedAdminPassword}`);
+      console.log(`Created admin account: ${config.seedAdminEmail}`);
     }
   })();
 }

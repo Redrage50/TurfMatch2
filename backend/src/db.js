@@ -1,21 +1,98 @@
 import fs from "node:fs";
 import path from "node:path";
 import initSqlJs from "sql.js";
+import pg from "pg";
 import { config } from "./config.js";
 
 // SQLite compiled to WebAssembly (sql.js): a real SQL database with no native build step,
-// so `npm install` works on any machine without a C++ compiler. The database lives in
-// memory while the server runs and is written to disk after every change.
+// so `npm install` works on any machine without a C++ compiler. It runs in memory and is
+// saved after every change to ONE of two places:
+//   - DATABASE_URL set  -> a hosted Postgres (durable across restarts, redeploys and sleeps)
+//   - otherwise         -> a local file, backend/data/turfmatch.db
 const SQL = await initSqlJs();
-fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
-const raw = fs.existsSync(config.dbFile) ? new SQL.Database(fs.readFileSync(config.dbFile)) : new SQL.Database();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let pool = null;
+if (config.databaseUrl) {
+  pool = new pg.Pool({
+    connectionString: config.databaseUrl,
+    ssl: /localhost|127\.0\.0\.1/.test(config.databaseUrl) ? false : { rejectUnauthorized: false },
+    max: 2,
+    connectionTimeoutMillis: 20000, // a sleeping hosted database can take a few seconds to wake
+  });
+  pool.on("error", (e) => console.error("Postgres connection error:", e.message));
+}
+export const storageMode = pool ? "postgres" : "file";
+
+async function loadSnapshot() {
+  if (pool) {
+    await pool.query(`CREATE TABLE IF NOT EXISTS app_snapshot (
+      id INT PRIMARY KEY, data BYTEA NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+    const r = await pool.query("SELECT data FROM app_snapshot WHERE id = 1");
+    return r.rows[0] ? new Uint8Array(r.rows[0].data) : null;
+  }
+  fs.mkdirSync(path.dirname(config.dbFile), { recursive: true });
+  return fs.existsSync(config.dbFile) ? fs.readFileSync(config.dbFile) : null;
+}
+
+let bytes;
+try {
+  bytes = await loadSnapshot();
+} catch (e) {
+  // Never start with an empty database if the real one couldn't be read: the next save
+  // would overwrite the real data with an empty copy.
+  console.error("Could not load the database:", e.message);
+  throw e;
+}
+const raw = bytes ? new SQL.Database(bytes) : new SQL.Database();
+console.log(`Storage: ${storageMode}${bytes ? " (existing data loaded)" : " (new database)"}`);
 
 let depth = 0;
+let dirty = false;
+let timer = null;
+let saving = null;
+
+async function saveToPostgres() {
+  while (dirty) {
+    dirty = false;
+    const buf = Buffer.from(raw.export());
+    try {
+      await pool.query(
+        `INSERT INTO app_snapshot (id, data, updated_at) VALUES (1, $1, now())
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+        [buf]
+      );
+    } catch (e) {
+      console.error("Saving to Postgres failed, will retry:", e.message);
+      dirty = true;
+      await sleep(2000);
+    }
+  }
+}
+
+function startSave() {
+  timer = null;
+  if (!saving) saving = saveToPostgres().finally(() => { saving = null; });
+  return saving;
+}
+
 function persist() {
   if (depth > 0) return; // inside a transaction: save once at the end
-  const tmp = config.dbFile + ".tmp";
-  fs.writeFileSync(tmp, Buffer.from(raw.export()));
-  fs.renameSync(tmp, config.dbFile);
+  if (!pool) {
+    const tmp = config.dbFile + ".tmp";
+    fs.writeFileSync(tmp, Buffer.from(raw.export()));
+    fs.renameSync(tmp, config.dbFile);
+    return;
+  }
+  dirty = true; // batch bursts of writes into one upload
+  if (!timer && !saving) timer = setTimeout(startSave, 250);
+}
+
+// Call before the process exits so the last changes are not lost.
+export async function flush() {
+  if (!pool) return;
+  if (timer) { clearTimeout(timer); timer = null; }
+  if (dirty || saving) await Promise.race([startSave(), sleep(8000)]);
 }
 
 // Small adapter that gives sql.js the same prepare().get/all/run and transaction() API

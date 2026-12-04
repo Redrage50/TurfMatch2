@@ -9,6 +9,7 @@ import { players, teams } from "./routes/people.js";
 import connections from "./routes/connections.js";
 import ratings from "./routes/ratings.js";
 import { seedIfEmpty } from "./seed.js";
+import { storageMode } from "./db.js";
 import { HttpError } from "./validate.js";
 
 seedIfEmpty();
@@ -18,7 +19,7 @@ app.use(cors({ origin: config.corsOrigins }));
 app.use(express.json({ limit: "100kb" }));
 app.use(authenticate);
 
-app.get("/api/health", (_req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+app.get("/api/health", (_req, res) => res.json({ ok: true, storage: storageMode, time: new Date().toISOString() }));
 app.use("/api/auth", auth);
 app.use("/api/turfs", turfs);
 app.use("/api/bookings", bookings);
